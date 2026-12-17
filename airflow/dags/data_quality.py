@@ -3,37 +3,32 @@
 Every task runs one step of dq.py (python dq.py <step> ...), so a task
 does in Airflow exactly what the same command does by hand.
 
-    dq_ingest_validate    ingest -> profile -> validate -> merge -> metrics
-                          -> metadata -> gold -> semantic -> powerbi
-                          A new source file: land it, check it, publish the
-                          valid records (incremental load into silver).
-                          Triggered by the correction UI ("Load new data",
-                          files saved under data/raw/uploads/), or by hand
-                          with {"input": "<csv path>"}. One run at a time.
+        dq_ingest_validate    ingest -> profile -> drift -> validate -> merge
+                          -> metrics -> metadata -> gold -> semantic -> powerbi
+                          A new source file received through data/landing/.
+                          The file_watcher DAG discovers the file and triggers
+                          this DAG with {"input": "<csv path>"}.
+                          Valid records are published; invalid records go
+                          to Quarantine. One run at a time.
+
     dq_apply_corrections  import-corrections -> revalidate -> merge -> metrics
                           -> metadata -> gold -> semantic -> powerbi
-                          A filled-in correction file for a run. Triggered by
-                          the correction UI when someone sends an uploaded
-                          file (saved under data/corrections/), or by hand with
-                          {"run": "<ingestion id>", "file": "<csv path>",
-                          "user": "<who corrected>"}. One run at a time, so
-                          two uploads are applied one after the other.
+                          A correction file submitted through the correction
+                          UI (saved under data/corrections/). Triggered by
+                          the correction UI with {"run": "<ingestion id>",
+                          "file": "<csv path>", "user": "<who corrected>"}.
+                          One run at a time.
+
     dq_publish            merge -> metrics -> metadata -> gold -> semantic
-                          -> powerbi, every evening
-                          Puts the records fixed in the correction UI that
-                          day into the clean data and the gold star schema.
-                          Also triggered by "Publish to clean data" in the
-                          correction UI with {"run": "<ingestion id>",
-                          "user": "<who published>"}. One run at a time.
+                          -> powerbi, every evening.
+                          Publishes records fixed through the correction UI.
+                          Also triggered manually from the UI with
+                          {"run": "<ingestion id>", "user": "<who published>"}.
 
-The data work of the steps runs on Spark: the tasks submit their jobs to
-the cluster named by SPARK_MASTER (docker-compose.yml). metrics loads
-the DQ tables of the semantic layer (dbt: semantic.dq_*); semantic
-computes the business and DQ metrics (dbt + MetricFlow) and stores them in
-the semantic schema; powerbi refreshes the Power BI semantic model from PostgreSQL, so
-the reports show the run's data when the run ends. Without the POWERBI_*
-settings (.env) it exits with 99 and Airflow marks it skipped.
-
+    file_watcher          discovers stable CSV files in data/landing/,
+                          triggers dq_ingest_validate, then archives the
+                          source file after successful completion. Failed
+                          processing files go to data/failed/.
 Environment of the Airflow workers
     METAFLOW_HOME    project folder holding dq.py and config/
                      (default /opt/metaflow)
@@ -109,8 +104,8 @@ with DAG(
     start_date=datetime(2026, 1, 1),
     schedule=None,
     catchup=False,
-    # Triggered by the correction UI: a paused DAG would leave its runs
-    # queued. One file at a time, loaded in the order they were sent.
+    # Triggered by the File Watcher or manually.
+    # One ingestion run at a time.
     is_paused_upon_creation=False,
     max_active_runs=1,
     default_args=DEFAULT_ARGS,
@@ -121,10 +116,10 @@ with DAG(
 ):
     # A file already in bronze exits with 99: BashOperator's skip code, so
     # the task and the rest of the run are skipped (nothing new to load).
-    # The path may come from the UI: passed in the environment, not pasted
-    # into the shell command.
+    # The source path comes from DAG run configuration or the default parameter.
+    # It is passed through the environment, not pasted into the shell command.
     ingest = task("ingest", "ingest", '--input "$DQ_INPUT"', do_xcom_push=True,
-                  skip_on_exit_code=99, env={"DQ_INPUT": "{{ params.input }}"},
+                  skip_on_exit_code=99, env={"DQ_INPUT": "{{ dag_run.conf.get('input', params.input) }}"},
                   append_env=True)
     profile = task("profile", "profile", f"--run {INGESTED}")
     drift = task("drift", "drift", f"--run {INGESTED}")
