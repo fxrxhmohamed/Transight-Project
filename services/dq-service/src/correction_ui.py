@@ -28,7 +28,7 @@ Pages
                    sending saves the file under data/corrections/ and
                    triggers the dq_apply_corrections DAG with it
     Load new data  upload a new source file (CSV); it is saved under
-                   data/raw/uploads/ and triggers the dq_ingest_validate DAG
+                   data/landing/ and is picked up by the file_watcher DAG
                    (ingest, validate, incremental load into silver, gold).
                    A file already loaded (same SHA-256) is refused. Shown
                    even before any data is loaded (the initial load)
@@ -1248,19 +1248,9 @@ def show_airflow_runs(layout: Layout) -> None:
 
 
 # ============================================================
-# Load new data through Airflow (dq_ingest_validate)
+# Load new source data through Landing and File Watcher
 # ============================================================
-
-INGEST_DAG = "dq_ingest_validate"
-UPLOADS_FOLDER = Path("data") / "raw" / "uploads"
-INGEST_STATES = {
-    "queued": ("Waiting to start", st.info),
-    "running": ("Loading and checking the data...", st.info),
-    "success": ("Done: loaded, checked and published. Records with problems "
-                "are waiting in Fix records (pick the new batch in Settings).",
-                st.success),
-    "failed": ("Failed: ask whoever runs Airflow to look at this run.", st.error),
-}
+LANDING_FOLDER = Path("data") / "landing"
 
 
 def file_name_part(text: str) -> str:
@@ -1279,56 +1269,112 @@ def loaded_as(dataset: str, sha256: str) -> str | None:
     return row[0] if row else None
 
 
+
+def pending_in_landing(dataset: str, sha256: str) -> str | None:
+    """Find identical file content already waiting in Landing."""
+
+    landing = ROOT / LANDING_FOLDER
+
+    if not landing.exists():
+        return None
+
+    dataset_key = hashlib.sha256(
+        dataset.encode("utf-8")
+    ).hexdigest()[:12]
+    for path in landing.glob(f"ds_{dataset_key}_*.csv"):
+        try:
+            existing_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            continue
+
+        if existing_hash == sha256:
+            return path.name
+
+    return None
+
+
+
 def read_header(content: bytes) -> list[str]:
     first = content[:1 << 16].decode("utf-8-sig", errors="replace").splitlines()
     return next(csv.reader(first[:1]), []) if first else []
 
 
 def send_new_data(dataset: str, user: str, name: str, content: bytes) -> None:
-    """Save the file where Airflow reads it and trigger dq_ingest_validate."""
+    """Save a new source file to Landing for the File Watcher."""
 
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    relative = (UPLOADS_FOLDER / dataset /
-                f"{stamp}_{file_name_part(user) or 'user'}_"
-                f"{file_name_part(Path(name).stem) or 'data'}.csv")
-    (ROOT / relative).parent.mkdir(parents=True, exist_ok=True)
-    (ROOT / relative).write_bytes(content)
-    try:
-        dag_run = airflow_trigger.trigger(INGEST_DAG, {"input": relative.as_posix()})
-    except airflow_trigger.AirflowError as error:
-        st.error(f"The file could not be handed to Airflow: {error}")
+    file_hash = hashlib.sha256(content).hexdigest()
+
+    previous = loaded_as(dataset, file_hash)
+    if previous:
+        st.error(
+            f"This exact file was already loaded ({run_label(previous)})."
+        )
         return
-    st.session_state["ingest_runs"] = [
-        {"dag_run": dag_run, "file": name},
-        *st.session_state.get("ingest_runs", []),
+
+    pending = pending_in_landing(dataset, file_hash)
+    if pending:
+        st.error(
+            f"This exact file is already waiting in Landing ({pending})."
+        )
+        return
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    dataset_key = hashlib.sha256(
+        dataset.encode("utf-8")
+    ).hexdigest()[:12]
+
+    filename = (
+        f"ds_{dataset_key}_{stamp}_"
+        f"{file_name_part(user) or 'user'}_"
+        f"{file_name_part(Path(name).stem) or 'data'}.csv"
+    )
+
+    landing = ROOT / LANDING_FOLDER
+    landing.mkdir(parents=True, exist_ok=True)
+
+    final_path = landing / filename
+    temp_path = landing / f".{filename}.part"
+
+    try:
+        temp_path.write_bytes(content)
+        temp_path.replace(final_path)
+    except OSError as error:
+        temp_path.unlink(missing_ok=True)
+        st.error(f"Could not save the file to Landing: {error}")
+        return
+
+    st.session_state["landing_uploads"] = [
+        {"file": filename, "dataset": dataset},
+        *st.session_state.get("landing_uploads", []),
     ][:5]
-    st.rerun()
 
-
-def show_ingest_runs() -> None:
-    """New data files sent to Airflow from this session."""
-
-    show_dag_runs(INGEST_DAG, st.session_state.get("ingest_runs", []),
-                  INGEST_STATES, "Files being loaded", "refresh_ingest")
-
+    st.success(f"{name} uploaded successfully to Landing.")
+    st.info("Waiting for the File Watcher to pick up the file.")
 
 def page_load(registry: Registry, user: str) -> None:
     st.title("Load new data")
-    st.caption("Upload a new data file (CSV). It is loaded, checked and the "
-               "valid records are published; records with problems wait in "
-               "Fix records. A file that was loaded before is not loaded again; "
-               "records already in the data are only updated when their values "
-               "changed.")
-    show_ingest_runs()
-    if not airflow_trigger.enabled():
-        st.info("Loading files from here needs Airflow (AIRFLOW_API_URL). "
-                "Without it: python dq.py pipeline --input <file>.")
-        return
+    st.caption(
+        "Upload a new CSV source file. It will be saved to Landing "
+        "and automatically picked up by the File Watcher. "
+        "Valid records will be processed through the data quality pipeline; "
+        "invalid records will be sent to Quarantine."
+    )
+
+    uploads = st.session_state.get("landing_uploads", [])
+    if uploads:
+        with st.container(border=True):
+            st.markdown("#### Recent uploads")
+            for item in uploads:
+                st.info(
+                    f"{item['file']} — Saved to Landing."
+                )
 
     dataset = registry.dataset.get("name", "dataset")
     uploaded = st.file_uploader("Data file", type=["csv"], key="new_data")
+
     if uploaded is None:
         return
+
     content = uploaded.getvalue()
 
     header = read_header(content)
@@ -1336,40 +1382,65 @@ def page_load(registry: Registry, user: str) -> None:
     key = list(registry.dataset.get("primary_key") or [])
     missing = [c for c in expected if c not in header]
     extra = [c for c in header if c not in expected]
-    previous = loaded_as(dataset, hashlib.sha256(content).hexdigest())
-
+    file_hash = hashlib.sha256(content).hexdigest()
+    previous = loaded_as(dataset, file_hash)
+    pending = pending_in_landing(dataset, file_hash)
     sizes = st.columns(3)
     sizes[0].metric("Size", f"{len(content) / 1e6:,.1f} MB")
     sizes[1].metric("Columns", len(header))
     lines = max(content.count(b"\n") - 1, 0)
     sizes[2].metric("Lines", f"{lines:,}")
+
     try:
-        st.dataframe(pd.read_csv(io.BytesIO(content), nrows=5, dtype=str,
-                                 keep_default_na=False, encoding="utf-8-sig"),
-                     hide_index=True)
+        st.dataframe(
+            pd.read_csv(
+                io.BytesIO(content),
+                nrows=5,
+                dtype=str,
+                keep_default_na=False,
+                encoding="utf-8-sig",
+            ),
+            hide_index=True,
+        )
     except (ValueError, UnicodeDecodeError) as error:
         st.error(f"The file cannot be read as CSV: {error}")
         return
 
     problems = []
+
     if previous:
-        problems.append(f"This exact file was already loaded ({run_label(previous)}).")
+        problems.append(
+            f"This exact file was already loaded ({run_label(previous)})."
+        )
+
+    if pending:
+        problems.append(
+            f"This exact file is already waiting in Landing ({pending})."
+        )
     if missing_key := [c for c in key if c not in header]:
-        problems.append(f"The file has no {', '.join(missing_key)} column.")
+        problems.append(
+            f"The file has no {', '.join(missing_key)} column."
+        )
+
     if problems:
         for problem in problems:
             st.error(problem)
         return
+
     if missing:
-        st.warning(f"Columns missing from the file (their checks will fail): "
-                   f"{', '.join(missing)}")
+        st.warning(
+            f"Columns missing from the file (their checks will fail): "
+            f"{', '.join(missing)}"
+        )
+
     if extra:
-        st.warning(f"Columns the data does not know (loaded as they are): "
-                   f"{', '.join(extra)}")
+        st.warning(
+            f"Columns the data does not know (loaded as they are): "
+            f"{', '.join(extra)}"
+        )
 
     if st.button(f"Load {uploaded.name}", type="primary"):
         send_new_data(dataset, user, uploaded.name, content)
-
 
 # ============================================================
 # Main
